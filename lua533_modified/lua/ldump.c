@@ -137,9 +137,12 @@ static void DumpConstants (const Proto *f, DumpState *D) {
       case LUA_TNUMFLT:
         DumpNumber(fltvalue(o), D);
             break;
-      case LUA_TNUMINT:
-        DumpInteger(ivalue(o), D);
+      case LUA_TNUMINT: {
+        lua_Integer i = ivalue(o);
+        if (f->obfuscated & 0x02) i = ENCRYPT_INT(i);
+        DumpInteger(i, D);
             break;
+      }
       case LUA_TSHRSTR:
       case LUA_TLNGSTR:
         DumpString(tsvalue(o), D);
@@ -199,7 +202,7 @@ static void DumpFunction (const Proto *f, TString *psource, DumpState *D) {
   DumpByte(f->numparams, D);
   DumpByte(f->is_vararg, D);
   DumpByte(f->maxstacksize, D);
-  DumpByte(f->obfuscated, D);
+  DumpByte(f->obfuscated & ~0x02, D);
   DumpInt(f->scratch_base, D);
   DumpInt(f->inst_seed, D);
   DumpOpMap(f, D);
