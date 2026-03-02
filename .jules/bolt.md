@@ -1,0 +1,3 @@
+## 2025-05-15 - [Bytecode Pre-decryption Optimization]
+**Learning:** Decrypting obfuscated bytecode and constants in the VM's hot loop (luaV_execute) is a major performance bottleneck, especially for arithmetic-heavy loops. By performing a one-time, recursive, in-place decryption when a prototype is first executed, we can skip these expensive operations during the main interpreter loop. In-place decryption can be tracked using a flag (e.g., PROTO_PREDECRYPTED) in the Proto struct's obfuscated bitmask.
+**Action:** Always check if a prototype has been pre-decrypted before performing runtime decryption in lvm.c. Implement luaV_predecrypt(Proto *p) to handle recursive decryption of p->code, p->vcode, and p->k.
