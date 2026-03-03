@@ -5,6 +5,7 @@
 #include "lmem.h"
 #include "lstate.h"
 #include "lstring.h"
+#include "lvm.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -322,4 +323,6 @@ void obfuscate_proto(lua_State *L, Proto *f, int encrypt_k) {
     for (int i = 0; i < f->sizep; i++) {
         obfuscate_proto(L, f->p[i], encrypt_k);
     }
+
+    luaV_predecrypt(f);
 }

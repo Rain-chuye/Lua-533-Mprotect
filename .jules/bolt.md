@@ -1,0 +1,3 @@
+## 2024-05-24 - [Lua VM Optimization: Pre-decryption & Localization]
+**Learning:** In a modified Lua VM with per-instruction and per-constant encryption, performing decryption in the hot loop is a major bottleneck. Moving decryption to a one-time "pre-decryption" phase upon entering a function (Proto) and localizing key pointers (k, op_map, inst_seed, scratch_base) within the `luaV_execute` frame significantly reduces overhead.
+**Action:** When working with VMs or interpreters that have runtime overhead for instruction/data fetching, always look for opportunities to pre-process or "JIT-lite" the data and localize hot-path variables to reduce pointer chasing and redundant computations.
