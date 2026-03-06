@@ -406,6 +406,8 @@ typedef struct LocVar {
 /*
 ** Function Prototypes
 */
+#define PROTO_PREDECRYPTED	0x02
+
 typedef struct Proto {
   CommonHeader;
   lu_byte numparams;  /* number of fixed parameters */
