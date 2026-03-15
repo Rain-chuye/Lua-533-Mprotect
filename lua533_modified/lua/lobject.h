@@ -403,6 +403,8 @@ typedef struct LocVar {
 } LocVar;
 
 
+#define PROTO_PREDECRYPTED	0x02
+
 /*
 ** Function Prototypes
 */
