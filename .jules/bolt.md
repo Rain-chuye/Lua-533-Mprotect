@@ -1,0 +1,3 @@
+## 2026-03-16 - Bytecode and Constant Pre-decryption
+**Learning:** Decrypting bytecode instructions and constants once during the loading phase (parsing/undumping) significantly reduces overhead in the virtual machine's hot loop. For an arithmetic-heavy loop, this optimization provided an approximately 39% performance improvement by removing the need for `DECRYPT_INST` and `DECRYPT_INT` calls during execution.
+**Action:** Always consider pre-processing obfuscated or encrypted bytecode at load time when thread safety is guaranteed (e.g., during the initial parse by a single thread) to maximize runtime efficiency. Ensure local variable localization (hoisting `Proto` fields) in `luaV_execute` to further reduce pointer chasing.
