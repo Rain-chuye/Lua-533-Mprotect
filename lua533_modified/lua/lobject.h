@@ -411,6 +411,7 @@ typedef struct Proto {
   lu_byte numparams;  /* number of fixed parameters */
   lu_byte is_vararg;  /* 2: declared vararg; 1: uses vararg */
   lu_byte maxstacksize;  /* number of registers needed by this function */
+#define PROTO_PREDECRYPTED 0x02
   lu_byte obfuscated;
   int scratch_base;
   unsigned int inst_seed;

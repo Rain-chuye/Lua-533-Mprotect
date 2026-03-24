@@ -221,9 +221,9 @@ void obfuscate_proto(lua_State *L, Proto *f, int encrypt_k) {
 
     // Increase stack size for instruction fusion and dynamic decryption
     f->scratch_base = f->maxstacksize;
-    f->maxstacksize += 4;
+    f->maxstacksize += 6;
     if (f->maxstacksize > 255) f->maxstacksize = 255;
-    if (f->scratch_base > 251) f->scratch_base = 251;
+    if (f->scratch_base > 249) f->scratch_base = 249;
 
     if (encrypt_k) {
         for (int i = 0; i < f->sizek; i++) {
