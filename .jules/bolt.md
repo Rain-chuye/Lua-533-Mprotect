@@ -1,0 +1,3 @@
+## 2025-05-15 - [Pre-decryption of Bytecode and Constants]
+**Learning:** In an obfuscated VM, runtime decryption of instructions and constants in the hot loop is a major bottleneck. Pre-decrypting once during the loading phase significantly reduces execution time. Handling both integers and floating-point constants is crucial for correctness.
+**Action:** Implement `luaV_predecrypt` called during `f_parser` and `luaY_parser`. Use a flag (e.g., `PROTO_PREDECRYPTED`) in the `Proto` struct to skip runtime decryption in `luaV_execute`. Update helper functions like `get_rk_ptr` and `luaV_finish*` to handle `const TValue *` to avoid unnecessary copies and compiler warnings.
