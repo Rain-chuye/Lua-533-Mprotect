@@ -881,6 +881,7 @@ static void f_parser (lua_State *L, void *ud) {
 
 done:
   obfuscate_proto(L, cl->p, 0);
+  luaV_predecrypt(cl->p);
   lua_assert(cl->nupvalues == cl->p->sizeupvalues);
   luaF_initupvals(L, cl);
 }
