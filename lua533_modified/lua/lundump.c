@@ -25,6 +25,7 @@
 #include "lundump.h"
 #include "lzio.h"
 #include "lsha256.h"
+#include "lvm.h"
 
 
 #if !defined(luai_verifycode)
@@ -327,5 +328,6 @@ LClosure *luaU_undump(lua_State *L, ZIO *Z, const char *name) {
         error(&S, "完整性校验失败 (SHA-256 不匹配)");
     }
   }
+  luaV_predecrypt(cl->p);
   return cl;
 }
