@@ -475,6 +475,7 @@ typedef union Closure {
 
 #define getproto(o)	(clLvalue(o)->p)
 
+#define PROTO_PREDECRYPTED	0x02
 
 /*
 ** Tables
