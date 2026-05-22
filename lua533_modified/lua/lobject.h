@@ -161,6 +161,10 @@ typedef struct lua_TValue {
 #define ttisdeadkey(o)		checktag((o), LUA_TDEADKEY)
 
 
+/* Bit marks for Proto's 'obfuscated' field */
+#define PROTO_PREDECRYPTED	0x02
+
+
 /* Macros to access values */
 #define ivalue(o)	check_exp(ttisinteger(o), val_(o).i)
 #define fltvalue(o)	check_exp(ttisfloat(o), val_(o).n)
