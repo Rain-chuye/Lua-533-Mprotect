@@ -1,5 +1,5 @@
 /*
-** $Id: lvm.c,v 2.268 2016/02/05 19:59:14 roberto Exp $
+** : lvm.c,v 2.268 2016/02/05 19:59:14 roberto Exp $
 ** Lua virtual machine
 ** See Copyright Notice in lua.h
 */
@@ -38,6 +38,7 @@
 #define MAXTAGLOOP	2000
 
 #define GET_REAL_OPCODE(i, p) ((p)->op_map ? (OpCode)(p)->op_map[GET_OPCODE(i)] : GET_OPCODE(i))
+#define GET_REAL_OPCODE_LOCAL(i, map) ((map) ? (OpCode)(map)[GET_OPCODE(i)] : GET_OPCODE(i))
 
 
 
@@ -58,11 +59,9 @@
 ** of an integer. In a worst case, NBM == 113 for long double and
 ** sizeof(integer) == 32.)
 */
-#if ((((LUA_MAXINTEGER >> (NBM / 4)) >> (NBM / 4)) >> (NBM / 4)) \
-	>> (NBM - (3 * (NBM / 4))))  >  0
+#if ((((LUA_MAXINTEGER >> (NBM / 4)) >> (NBM / 4)) >> (NBM / 4)) 	>> (NBM - (3 * (NBM / 4))))  >  0
 
-#define l_intfitsf(i)  \
-  (-((lua_Integer)1 << NBM) <= (i) && (i) <= ((lua_Integer)1 << NBM))
+#define l_intfitsf(i)    (-((lua_Integer)1 << NBM) <= (i) && (i) <= ((lua_Integer)1 << NBM))
 
 #endif
 
@@ -162,7 +161,7 @@ static int forlimit (const TValue *obj, lua_Integer *p, lua_Integer step,
 ** if 'slot' is NULL, 't' is not a table; otherwise, 'slot' points to
 ** t[k] entry (which must be nil).
 */
-void luaV_finishget (lua_State *L, const TValue *t, TValue *key, StkId val,
+void luaV_finishget (lua_State *L, const TValue *t, const TValue *key, StkId val,
                       const TValue *slot) {
   int loop;  /* counter to avoid infinite loops */
   const TValue *tm;  /* metamethod */
@@ -188,7 +187,7 @@ void luaV_finishget (lua_State *L, const TValue *t, TValue *key, StkId val,
       return;
     }
     t = tm;  /* else try to access 'tm[key]' */
-    if (luaV_fastget(L,t,key,slot,luaH_get)) {  /* fast track? */
+    if (luaV_fastget(L,t,cast(TValue *, key),slot,luaH_get)) {  /* fast track? */
       setobj2s(L, val, slot);  /* done */
       return;
     }
@@ -205,8 +204,8 @@ void luaV_finishget (lua_State *L, const TValue *t, TValue *key, StkId val,
 ** entry.  (The value at 'slot' must be nil, otherwise 'luaV_fastset'
 ** would have done the job.)
 */
-void luaV_finishset (lua_State *L, const TValue *t, TValue *key,
-                     StkId val, const TValue *slot) {
+void luaV_finishset (lua_State *L, const TValue *t, const TValue *key,
+                     const TValue *val, const TValue *slot) {
   int loop;  /* counter to avoid infinite loops */
   for (loop = 0; loop < MAXTAGLOOP; loop++) {
     const TValue *tm;  /* '__newindex' metamethod */
@@ -216,7 +215,7 @@ void luaV_finishset (lua_State *L, const TValue *t, TValue *key,
       tm = fasttm(L, h->metatable, TM_NEWINDEX);  /* get metamethod */
       if (tm == NULL) {  /* no metamethod? */
         if (slot == luaO_nilobject)  /* no previous entry? */
-          slot = luaH_newkey(L, h, key);  /* create one */
+          slot = luaH_newkey(L, h, cast(TValue *, key));  /* create one */
         /* no metamethod and (now) there is an entry with given key */
         setobj2t(L, cast(TValue *, slot), val);  /* set its new value */
         invalidateTMcache(h);
@@ -231,11 +230,11 @@ void luaV_finishset (lua_State *L, const TValue *t, TValue *key,
     }
     /* try the metamethod */
     if (ttisfunction(tm)) {
-      luaT_callTM(L, tm, t, key, val, 0);
+      luaT_callTM(L, tm, t, key, cast(TValue *, val), 0);
       return;
     }
     t = tm;  /* else repeat assignment over 'tm' */
-    if (luaV_fastset(L, t, key, slot, luaH_get, val))
+    if (luaV_fastset(L, t, cast(TValue *, key), slot, luaH_get, val))
       return;  /* done */
     /* else loop */
   }
@@ -456,8 +455,7 @@ int luaV_equalobj (lua_State *L, const TValue *t1, const TValue *t2) {
 
 
 /* macro used by 'luaV_concat' to ensure that element at 'o' is a string */
-#define tostring(L,o)  \
-	(ttisstring(o) || (cvt2str(o) && (luaO_tostring(L, o), 1)))
+#define tostring(L,o)  	(ttisstring(o) || (cvt2str(o) && (luaO_tostring(L, o), 1)))
 
 #define isemptystr(o)	(ttisshrstring(o) && tsvalue(o)->shrlen == 0)
 
@@ -656,6 +654,71 @@ static void pushclosure (lua_State *L, Proto *p, UpVal **encup, StkId base,
 
 
 /*
+** One-time pre-decryption and optimization of function prototypes.
+** This moves decryption and remapping overhead from the hot execution loop
+** to the loading/parsing phase.
+*/
+void luaV_predecrypt (lua_State *L, Proto *f) {
+  int i;
+  if (f->obfuscated & PROTO_PREDECRYPTED) return;
+
+  /* 1. Decrypt instructions and remap opcodes */
+  for (i = 0; i < f->sizecode; i++) {
+    f->code[i] = DECRYPT_INST(f->code[i], i, f->inst_seed);
+    if (f->op_map) {
+      OpCode op = GET_OPCODE(f->code[i]);
+      SET_OPCODE(f->code[i], f->op_map[op]);
+    }
+  }
+
+  /* 2. Decrypt and transform virtualized bytecode (vcode) */
+  int vptr = 0;
+  while (vptr < f->sizevcode) {
+    int vcount_idx = vptr;
+    Instruction vcount_raw = DECRYPT_INST(f->vcode[vptr++], vcount_idx, f->inst_seed);
+    int count = (int)vcount_raw;
+    f->vcode[vcount_idx] = vcount_raw; /* Store plain count */
+
+    for (i = 0; i < count; i++) {
+      int idx = vptr;
+      Instruction raw_i = DECRYPT_INST(f->vcode[vptr++], idx, f->inst_seed);
+      /* Transform Custom ISA back to standard Lua layout */
+      Instruction vi = ~raw_i;
+      OpCode v_op = (OpCode)(vi & 0x3F);
+      int v_b = (vi >> 6) & 0x1FF;
+      int v_a = (vi >> 15) & 0xFF;
+      int v_c = (vi >> 23) & 0x1FF;
+
+      if (f->op_map) v_op = (OpCode)f->op_map[v_op];
+
+      /* Reconstruct standard instruction bits */
+      f->vcode[idx] = (v_op << POS_OP) | (v_a << POS_A) | (v_b << POS_B) | (v_c << POS_C);
+    }
+  }
+
+  /* 3. Decrypt integer constants */
+  for (i = 0; i < f->sizek; i++) {
+    TValue *o = &f->k[i];
+    if (ttisinteger(o)) {
+      o->value_.i = DECRYPT_INT(o->value_.i);
+    }
+    /* Floats are not encrypted in this version of the obfuscator */
+  }
+
+  f->obfuscated |= PROTO_PREDECRYPTED;
+  if (f->op_map) {
+      luaM_freearray(L, f->op_map, NUM_OPCODES);
+      f->op_map = NULL;
+  }
+
+  /* Recursively process child prototypes */
+  for (i = 0; i < f->sizep; i++) {
+    luaV_predecrypt(L, f->p[i]);
+  }
+}
+
+
+/*
 ** finish execution of an opcode interrupted by an yield
 */
 void luaV_finishOp (lua_State *L) {
@@ -732,8 +795,8 @@ void luaV_finishOp (lua_State *L) {
 
 
 #define RA(i)	(base+GETARG_A(i))
-#define RB(i)	check_exp(getBMode(GET_REAL_OPCODE(i, cl->p)) == OpArgR, base+GETARG_B(i))
-#define RC(i)	check_exp(getCMode(GET_REAL_OPCODE(i, cl->p)) == OpArgR, base+GETARG_C(i))
+#define RB(i)	check_exp(getBMode(GET_REAL_OPCODE_LOCAL(i, op_map)) == OpArgR, base+GETARG_B(i))
+#define RC(i)	check_exp(getCMode(GET_REAL_OPCODE_LOCAL(i, op_map)) == OpArgR, base+GETARG_C(i))
 
 static void decrypt_tv(TValue *o) {
   if (ttisinteger(o)) {
@@ -743,9 +806,9 @@ static void decrypt_tv(TValue *o) {
   }
 }
 
-static const TValue *get_rk_ptr(TValue *k, int arg, TValue *tmp) {
+static inline const TValue *get_rk_ptr(TValue *k, int arg, TValue *tmp, int predecrypted) {
   const TValue *c = &k[INDEXK(arg)];
-  if (ttisnumber(c)) {
+  if (!predecrypted && ttisnumber(c)) {
     *tmp = *c;
     decrypt_tv(tmp);
     return tmp;
@@ -753,45 +816,24 @@ static const TValue *get_rk_ptr(TValue *k, int arg, TValue *tmp) {
   return c;
 }
 
-#define RKB(i)	check_exp(getBMode(GET_REAL_OPCODE(i, cl->p)) == OpArgK, \
-	ISK(GETARG_B(i)) ? get_rk_ptr(k, GETARG_B(i), base + cl->p->scratch_base) : base+GETARG_B(i))
-#define RKC(i)	check_exp(getCMode(GET_REAL_OPCODE(i, cl->p)) == OpArgK, \
-	ISK(GETARG_C(i)) ? get_rk_ptr(k, GETARG_C(i), base + cl->p->scratch_base + 1) : base+GETARG_C(i))
+#define RKB(i)	check_exp(getBMode(GET_REAL_OPCODE_LOCAL(i, op_map)) == OpArgK, 	ISK(GETARG_B(i)) ? get_rk_ptr(k, GETARG_B(i), base + scratch_base, predecrypted) : base+GETARG_B(i))
+#define RKC(i)	check_exp(getCMode(GET_REAL_OPCODE_LOCAL(i, op_map)) == OpArgK, 	ISK(GETARG_C(i)) ? get_rk_ptr(k, GETARG_C(i), base + scratch_base + 1, predecrypted) : base+GETARG_C(i))
 
 
 /* execute a jump instruction */
-#define dojump(ci,i,e) \
-  { int a = GETARG_A(i); \
-    if (a != 0) luaF_close(L, ci->u.l.base + a - 1); \
-    ci->u.l.savedpc += GETARG_sBx(i) + e; }
+#define dojump(ci,i,e)   { int a = GETARG_A(i);     if (a != 0) luaF_close(L, ci->u.l.base + a - 1);     ci->u.l.savedpc += GETARG_sBx(i) + e; }
 
 /* for test instructions, execute the jump instruction that follows it */
-#define donextjump(ci)	{ \
-    i = *ci->u.l.savedpc; \
-    i = DECRYPT_INST(i, (int)(ci->u.l.savedpc - cl->p->code), cl->p->inst_seed); \
-    dojump(ci, i, 1); \
-}
+#define donextjump(ci)	{     i = *ci->u.l.savedpc;     if (!predecrypted) i = DECRYPT_INST(i, (int)(ci->u.l.savedpc - code), cl->p->inst_seed);     dojump(ci, i, 1); }
 
 
 #define Protect(x)	{ {x;}; base = ci->u.l.base; ra = RA(i); }
 
-#define checkGC(L,c)  \
-	{ luaC_condGC(L, L->top = (c),  /* limit of live values */ \
-                         Protect(L->top = ci->top));  /* restore top */ \
-           luai_threadyield(L); }
+#define checkGC(L,c)  	{ luaC_condGC(L, L->top = (c),  /* limit of live values */                          Protect(L->top = ci->top));  /* restore top */            luai_threadyield(L); }
 
 
 /* fetch an instruction and prepare its execution */
-#define vmfetch()	{ \
-  __builtin_prefetch(ci->u.l.savedpc + 1, 0, 3); \
-  i = *(ci->u.l.savedpc++); \
-  i = DECRYPT_INST(i, (int)(ci->u.l.savedpc - cl->p->code - 1), cl->p->inst_seed); \
-  if (__builtin_expect(L->hookmask & (LUA_MASKLINE | LUA_MASKCOUNT), 0)) \
-    Protect(luaG_traceexec(L)); \
-  ra = RA(i); /* WARNING: any stack reallocation invalidates 'ra' */ \
-  lua_assert(base == ci->u.l.base); \
-  lua_assert(base <= L->top && L->top < L->stack + L->stacksize); \
-}
+#define vmfetch()	{   __builtin_prefetch(ci->u.l.savedpc + 1, 0, 3);   i = *(ci->u.l.savedpc++);   if (!predecrypted) i = DECRYPT_INST(i, (int)(ci->u.l.savedpc - code - 1), cl->p->inst_seed);   if (__builtin_expect(L->hookmask & (LUA_MASKLINE | LUA_MASKCOUNT), 0))     Protect(luaG_traceexec(L));   ra = RA(i); /* WARNING: any stack reallocation invalidates 'ra' */   lua_assert(base == ci->u.l.base);   lua_assert(base <= L->top && L->top < L->stack + L->stacksize); }
 
 #if defined(LUA_USE_JUMP_TABLE)
 #define vmdispatch(o)	goto *jump_table[o]
@@ -808,17 +850,11 @@ static const TValue *get_rk_ptr(TValue *k, int arg, TValue *tmp) {
 ** copy of 'luaV_gettable', but protecting the call to potential
 ** metamethod (which can reallocate the stack)
 */
-#define gettableProtected(L,t,k,v)  { const TValue *slot; \
-  const TValue *rk = (k); \
-  if (luaV_fastget(L,t,rk,slot,luaH_get)) { setobj2s(L, v, slot); } \
-  else { Protect(luaV_finishget(L,t,cast(TValue *, rk),v,slot)); } }
+#define gettableProtected(L,t,k,v)  { const TValue *slot;   const TValue *rk = (k);   if (luaV_fastget(L,t,rk,slot,luaH_get)) { setobj2s(L, v, slot); }   else { Protect(luaV_finishget(L,t,rk,v,slot)); } }
 
 
 /* same for 'luaV_settable' */
-#define settableProtected(L,t,k,v) { const TValue *slot; \
-  const TValue *rk = (k); \
-  if (!luaV_fastset(L,t,rk,slot,luaH_get,v)) \
-    { Protect(luaV_finishset(L,t,cast(TValue *, rk),v,slot)); } }
+#define settableProtected(L,t,k,v) { const TValue *slot;   const TValue *rk = (k);   if (!luaV_fastset(L,t,rk,slot,luaH_get,v))     { Protect(luaV_finishset(L,t,rk,v,slot)); } }
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -860,6 +896,13 @@ void luaV_execute (lua_State *L) {
   Instruction *vpc = NULL;
   int vcount = 0;
   int vpc_idx = 0;
+
+  /* Localized Proto fields and flags for speed */
+  Instruction *code;
+  int predecrypted;
+  lu_byte *op_map;
+  int scratch_base;
+
   ci->callstatus |= CIST_FRESH;  /* fresh invocation of 'luaV_execute" */
   newframe:  /* reentry point when frame changes (call/return) */
   lua_assert(ci == L->ci);
@@ -867,22 +910,33 @@ void luaV_execute (lua_State *L) {
   k = cl->p->k;  /* local reference to function's constant table */
   base = ci->u.l.base;  /* local copy of function's base */
   vpc = NULL; vcount = 0;
+
+  /* Refresh localized fields */
+  code = cl->p->code;
+  predecrypted = cl->p->obfuscated & PROTO_PREDECRYPTED;
+  op_map = predecrypted ? NULL : cl->p->op_map;
+  scratch_base = cl->p->scratch_base;
+
   /* main loop of interpreter */
   for (;;) {
     L_next_ins: {
       Instruction i;
       StkId ra;
       if (__builtin_expect(vpc && vcount > 0, 0)) {
-        Instruction raw_i = *vpc++;
-        raw_i = DECRYPT_INST(raw_i, vpc_idx++, cl->p->inst_seed);
-        /* Decode Custom ISA: OP[0..5] | B[6..14] | A[15..22] | C[23..31] and bitwise NOT */
-        Instruction vi = ~raw_i;
-        OpCode v_op = (OpCode)(vi & 0x3F);
-        int v_b = (vi >> 6) & 0x1FF;
-        int v_a = (vi >> 15) & 0xFF;
-        int v_c = (vi >> 23) & 0x1FF;
-        /* Reconstruct standard instruction bits */
-        i = (v_op << POS_OP) | (v_a << POS_A) | (v_b << POS_B) | (v_c << POS_C);
+        if (predecrypted) {
+          i = *vpc++;
+        } else {
+          Instruction raw_i = *vpc++;
+          raw_i = DECRYPT_INST(raw_i, vpc_idx++, cl->p->inst_seed);
+          /* Decode Custom ISA: OP[0..5] | B[6..14] | A[15..22] | C[23..31] and bitwise NOT */
+          Instruction vi = ~raw_i;
+          OpCode v_op = (OpCode)(vi & 0x3F);
+          int v_b = (vi >> 6) & 0x1FF;
+          int v_a = (vi >> 15) & 0xFF;
+          int v_c = (vi >> 23) & 0x1FF;
+          /* Reconstruct standard instruction bits */
+          i = (v_op << POS_OP) | (v_a << POS_A) | (v_b << POS_B) | (v_c << POS_C);
+        }
         vcount--;
         ra = RA(i);
       } else {
@@ -890,9 +944,9 @@ void luaV_execute (lua_State *L) {
         vmfetch();
       }
 #if defined(LUA_USE_JUMP_TABLE)
-      vmdispatch(GET_REAL_OPCODE(i, cl->p));
+      vmdispatch(GET_REAL_OPCODE_LOCAL(i, op_map));
 #else
-      vmdispatch(GET_REAL_OPCODE(i, cl->p)) {
+      vmdispatch(GET_REAL_OPCODE_LOCAL(i, op_map)) {
 #endif
       vmcase(OP_MOVE) {
         setobjs2s(L, ra, RB(i));
@@ -901,18 +955,20 @@ void luaV_execute (lua_State *L) {
       vmcase(OP_LOADK) {
         TValue *rb = k + GETARG_Bx(i);
         setobj2s(L, ra, rb);
-        decrypt_tv(ra);
+        if (!predecrypted) decrypt_tv(ra);
         vmbreak;
       }
       vmcase(OP_LOADKX) {
         TValue *rb;
         Instruction next_i = *ci->u.l.savedpc;
-        next_i = DECRYPT_INST(next_i, (int)(ci->u.l.savedpc - cl->p->code), cl->p->inst_seed);
-        lua_assert(GET_REAL_OPCODE(next_i, cl->p) == OP_EXTRAARG);
+        if (!predecrypted) {
+          next_i = DECRYPT_INST(next_i, (int)(ci->u.l.savedpc - code), cl->p->inst_seed);
+          lua_assert(GET_REAL_OPCODE_LOCAL(next_i, op_map) == OP_EXTRAARG);
+        }
         rb = k + GETARG_Ax(next_i);
         ci->u.l.savedpc++;
         setobj2s(L, ra, rb);
-        decrypt_tv(ra);
+        if (!predecrypted) decrypt_tv(ra);
         vmbreak;
       }
       vmcase(OP_LOADBOOL) {
@@ -934,13 +990,13 @@ void luaV_execute (lua_State *L) {
       }
       vmcase(OP_GETTABUP) {
         TValue *upval = cl->upvals[GETARG_B(i)]->v;
-        TValue *rc = RKC(i);
+        const TValue *rc = RKC(i);
         gettableProtected(L, upval, rc, ra);
         vmbreak;
       }
       vmcase(OP_GETTABLE) {
         StkId rb = RB(i);
-        TValue *rc = RKC(i);
+        const TValue *rc = RKC(i);
         if (ttistable(rb) && ttisinteger(rc)) {
             Table *t = hvalue(rb);
             lua_Integer idx = ivalue(rc);
@@ -954,8 +1010,8 @@ void luaV_execute (lua_State *L) {
       }
       vmcase(OP_SETTABUP) {
         TValue *upval = cl->upvals[GETARG_A(i)]->v;
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         if(ttistable(ra)) {
             Table *t = hvalue(ra);
             switch (t->type) {
@@ -981,8 +1037,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_SETTABLE) {
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         if(ttistable(ra)) {
             Table *t = hvalue(ra);
             switch (t->type) {
@@ -1025,7 +1081,7 @@ void luaV_execute (lua_State *L) {
       vmcase(OP_SELF) {
         const TValue *aux;
         StkId rb = RB(i);
-        TValue *rc = RKC(i);
+        const TValue *rc = RKC(i);
         TString *key = tsvalue(rc);  /* key must be a string */
         setobjs2s(L, ra + 1, rb);
         if (luaV_fastget(L, rb, key, aux, luaH_getstr)) {
@@ -1035,8 +1091,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_ADD) {
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         if (ttisinteger(rb) && ttisinteger(rc)) {
           setivalue(ra, intop(+, ivalue(rb), ivalue(rc)));
         }
@@ -1054,18 +1110,17 @@ void luaV_execute (lua_State *L) {
       }
       vmcase(OP_FUSE_PARTICLE_DIST) {
         Instruction next_i1 = *ci->u.l.savedpc++;
-        next_i1 = DECRYPT_INST(next_i1, (int)(ci->u.l.savedpc - cl->p->code - 1), cl->p->inst_seed);
+        if (!predecrypted) next_i1 = DECRYPT_INST(next_i1, (int)(ci->u.l.savedpc - code - 1), cl->p->inst_seed);
         Instruction next_i2 = *ci->u.l.savedpc++;
-        next_i2 = DECRYPT_INST(next_i2, (int)(ci->u.l.savedpc - cl->p->code - 1), cl->p->inst_seed);
+        if (!predecrypted) next_i2 = DECRYPT_INST(next_i2, (int)(ci->u.l.savedpc - code - 1), cl->p->inst_seed);
         int p1_idx = GETARG_B(i);
         int p2_idx = GETARG_C(i);
         int kx_idx = GETARG_Ax(next_i1);
         int ky_idx = GETARG_Ax(next_i2);
         TValue *p1 = base + p1_idx;
         TValue *p2 = base + p2_idx;
-        TValue *kx = ISK(kx_idx) ? k + RKASK(kx_idx) : base + kx_idx;
-        TValue *ky = ISK(ky_idx) ? k + RKASK(ky_idx) : base + ky_idx;
-        TValue v1, v2, v3, v4;
+        const TValue *kx = ISK(kx_idx) ? k + RKASK(kx_idx) : base + kx_idx;
+        const TValue *ky = ISK(ky_idx) ? k + RKASK(ky_idx) : base + ky_idx;
 
         /* Fast string key lookup */
         if (ttistable(p1) && ttistable(p2) && ttisshrstring(kx) && ttisshrstring(ky)) {
@@ -1082,12 +1137,12 @@ void luaV_execute (lua_State *L) {
             }
         }
         /* Fallback to slow path if needed */
-        gettableProtected(L, p1, kx, base + cl->p->scratch_base);
-        gettableProtected(L, base + p2_idx, kx, base + cl->p->scratch_base + 1);
-        gettableProtected(L, base + p1_idx, ky, base + cl->p->scratch_base + 2);
-        gettableProtected(L, base + p2_idx, ky, base + cl->p->scratch_base + 3);
+        gettableProtected(L, p1, kx, base + scratch_base);
+        gettableProtected(L, base + p2_idx, kx, base + scratch_base + 1);
+        gettableProtected(L, base + p1_idx, ky, base + scratch_base + 2);
+        gettableProtected(L, base + p2_idx, ky, base + scratch_base + 3);
         ra = RA(i);
-        StkId tmp = base + cl->p->scratch_base;
+        StkId tmp = base + scratch_base;
         lua_Number n1=0, n2=0, n3=0, n4=0;
         if (tonumber(tmp, &n1) && tonumber(tmp+1, &n2) && tonumber(tmp+2, &n3) && tonumber(tmp+3, &n4)) {
             setfltvalue(ra, sqrt((n1-n2)*(n1-n2) + (n3-n4)*(n3-n4)));
@@ -1096,8 +1151,8 @@ void luaV_execute (lua_State *L) {
       }
       vmcase(OP_FUSE_ADD_TO_FIELD) {
         TValue *t_val = base + GETARG_A(i);
-        TValue *rk_key = get_rk_ptr(k, GETARG_B(i), base + cl->p->scratch_base);
-        TValue *rk_val = get_rk_ptr(k, GETARG_C(i), base + cl->p->scratch_base + 1);
+        const TValue *rk_key = get_rk_ptr(k, GETARG_B(i), base + scratch_base, predecrypted);
+        const TValue *rk_val = get_rk_ptr(k, GETARG_C(i), base + scratch_base + 1, predecrypted);
         if (__builtin_expect(ttistable(t_val), 1)) {
             Table *h = hvalue(t_val);
             TValue *old_field = NULL;
@@ -1135,8 +1190,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_SUB) {
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         if (ttisinteger(rb) && ttisinteger(rc)) {
           setivalue(ra, intop(-, ivalue(rb), ivalue(rc)));
         }
@@ -1150,8 +1205,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_MUL) {
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         if (ttisinteger(rb) && ttisinteger(rc)) {
           setivalue(ra, intop(*, ivalue(rb), ivalue(rc)));
         }
@@ -1165,8 +1220,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_DIV) {  /* float division (always with floats) */
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         lua_Number nb; lua_Number nc;
         if (tonumber(rb, &nb) && tonumber(rc, &nc)) {
           setfltvalue(ra, luai_numdiv(L, nb, nc));
@@ -1175,8 +1230,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_BAND) {
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         lua_Integer ib; lua_Integer ic;
         if (tointeger(rb, &ib) && tointeger(rc, &ic)) {
           setivalue(ra, intop(&, ib, ic));
@@ -1185,8 +1240,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_BOR) {
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         lua_Integer ib; lua_Integer ic;
         if (tointeger(rb, &ib) && tointeger(rc, &ic)) {
           setivalue(ra, intop(|, ib, ic));
@@ -1195,8 +1250,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_BXOR) {
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         lua_Integer ib; lua_Integer ic;
         if (tointeger(rb, &ib) && tointeger(rc, &ic)) {
           setivalue(ra, intop(^, ib, ic));
@@ -1205,8 +1260,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_SHL) {
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         lua_Integer ib; lua_Integer ic;
         if (tointeger(rb, &ib) && tointeger(rc, &ic)) {
           setivalue(ra, luaV_shiftl(ib, ic));
@@ -1215,8 +1270,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_SHR) {
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         lua_Integer ib; lua_Integer ic;
         if (tointeger(rb, &ib) && tointeger(rc, &ic)) {
           setivalue(ra, luaV_shiftl(ib, -ic));
@@ -1225,8 +1280,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_MOD) {
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         lua_Number nb; lua_Number nc;
         if (ttisinteger(rb) && ttisinteger(rc)) {
           lua_Integer ib = ivalue(rb); lua_Integer ic = ivalue(rc);
@@ -1241,8 +1296,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_IDIV) {  /* floor division */
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         lua_Number nb; lua_Number nc;
         if (ttisinteger(rb) && ttisinteger(rc)) {
           lua_Integer ib = ivalue(rb); lua_Integer ic = ivalue(rc);
@@ -1255,8 +1310,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_POW) {
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         lua_Number nb; lua_Number nc;
         if (tonumber(rb, &nb) && tonumber(rc, &nc)) {
           setfltvalue(ra, luai_numpow(L, nb, nc));
@@ -1318,8 +1373,8 @@ void luaV_execute (lua_State *L) {
         vmbreak;
       }
       vmcase(OP_EQ) {
-        TValue *rb = RKB(i);
-        TValue *rc = RKC(i);
+        const TValue *rb = RKB(i);
+        const TValue *rc = RKC(i);
         Protect(
           if (luaV_equalobj(L, rb, rc) != GETARG_A(i))
             ci->u.l.savedpc++;
@@ -1565,9 +1620,9 @@ void luaV_execute (lua_State *L) {
       l_tfor_skip_call:
         L->top = ci->top;
         i = *(ci->u.l.savedpc++);  /* go to next instruction */
-        i = DECRYPT_INST(i, (int)(ci->u.l.savedpc - cl->p->code - 1), cl->p->inst_seed);
+        if (!predecrypted) i = DECRYPT_INST(i, (int)(ci->u.l.savedpc - code - 1), cl->p->inst_seed);
         ra = RA(i);
-        lua_assert(GET_REAL_OPCODE(i, cl->p) == OP_TFORLOOP);
+        lua_assert(GET_REAL_OPCODE_LOCAL(i, op_map) == OP_TFORLOOP);
         goto l_tforloop;
       }
       vmcase(OP_TFORLOOP) {
@@ -1586,8 +1641,8 @@ void luaV_execute (lua_State *L) {
         if (n == 0) n = cast_int(L->top - ra) - 1;
         if (c == 0) {
           Instruction next_i = *ci->u.l.savedpc;
-          next_i = DECRYPT_INST(next_i, (int)(ci->u.l.savedpc - cl->p->code), cl->p->inst_seed);
-          lua_assert(GET_REAL_OPCODE(next_i, cl->p) == OP_EXTRAARG);
+          if (!predecrypted) next_i = DECRYPT_INST(next_i, (int)(ci->u.l.savedpc - code), cl->p->inst_seed);
+          lua_assert(GET_REAL_OPCODE_LOCAL(next_i, op_map) == OP_EXTRAARG);
           c = GETARG_Ax(next_i);
           ci->u.l.savedpc++;
         }
@@ -1634,13 +1689,13 @@ void luaV_execute (lua_State *L) {
       vmcase(OP_TERNARY) {
         TValue *rb = RB(i);
         Instruction next_i = *ci->u.l.savedpc++;
-        next_i = DECRYPT_INST(next_i, (int)(ci->u.l.savedpc - cl->p->code - 1), cl->p->inst_seed);
+        if (!predecrypted) next_i = DECRYPT_INST(next_i, (int)(ci->u.l.savedpc - code - 1), cl->p->inst_seed);
         const TValue *rc_val;
         if (!l_isfalse(rb)) {
           rc_val = RKC(i);
         } else {
           int b = GETARG_Bx(next_i);
-          rc_val = ISK(b) ? get_rk_ptr(k, b, base + cl->p->scratch_base + 1) : base + b;
+          rc_val = ISK(b) ? get_rk_ptr(k, b, base + scratch_base + 1, predecrypted) : base + b;
         }
         setobj2s(L, ra, rc_val);
         vmbreak;
@@ -1652,19 +1707,23 @@ void luaV_execute (lua_State *L) {
           vpc = block_start;
           vpc_idx = vindex;
           Instruction vcount_raw = *vpc++;
-          vcount = (int)DECRYPT_INST(vcount_raw, vpc_idx++, cl->p->inst_seed);
+          if (predecrypted) {
+            vcount = (int)vcount_raw;
+          } else {
+            vcount = (int)DECRYPT_INST(vcount_raw, vpc_idx++, cl->p->inst_seed);
+          }
           ci->u.l.savedpc += (vcount - 1);
         }
         vmbreak;
       }
       vmcase(OP_FUSE_GETSUB) {
         Instruction next_i = *ci->u.l.savedpc++;
-        next_i = DECRYPT_INST(next_i, (int)(ci->u.l.savedpc - cl->p->code - 1), cl->p->inst_seed);
+        if (!predecrypted) next_i = DECRYPT_INST(next_i, (int)(ci->u.l.savedpc - code - 1), cl->p->inst_seed);
         int rd_idx = GETARG_Ax(next_i);
-        gettableProtected(L, RB(i), RKC(i), base + cl->p->scratch_base);
+        gettableProtected(L, RB(i), RKC(i), base + scratch_base);
         ra = RA(i);
-        TValue *v_res = base + cl->p->scratch_base;
-        TValue *rd_val = ISK(rd_idx) ? get_rk_ptr(k, RKASK(rd_idx), v_res + 1) : base + rd_idx;
+        TValue *v_res = base + scratch_base;
+        const TValue *rd_val = ISK(rd_idx) ? get_rk_ptr(k, RKASK(rd_idx), v_res + 1, predecrypted) : base + rd_idx;
         if (ttisnumber(v_res) && ttisnumber(rd_val)) {
           if (ttisinteger(v_res) && ttisinteger(rd_val)) {
             setivalue(ra, intop(-, ivalue(v_res), ivalue(rd_val)));
@@ -1680,12 +1739,12 @@ void luaV_execute (lua_State *L) {
       }
       vmcase(OP_FUSE_GETADD) {
         Instruction next_i = *ci->u.l.savedpc++;
-        next_i = DECRYPT_INST(next_i, (int)(ci->u.l.savedpc - cl->p->code - 1), cl->p->inst_seed);
+        if (!predecrypted) next_i = DECRYPT_INST(next_i, (int)(ci->u.l.savedpc - code - 1), cl->p->inst_seed);
         int rd_idx = GETARG_Ax(next_i);
-        gettableProtected(L, RB(i), RKC(i), base + cl->p->scratch_base);
+        gettableProtected(L, RB(i), RKC(i), base + scratch_base);
         ra = RA(i);
-        TValue *v_res = base + cl->p->scratch_base;
-        TValue *rd_val = ISK(rd_idx) ? get_rk_ptr(k, RKASK(rd_idx), v_res + 1) : base + rd_idx;
+        TValue *v_res = base + scratch_base;
+        const TValue *rd_val = ISK(rd_idx) ? get_rk_ptr(k, RKASK(rd_idx), v_res + 1, predecrypted) : base + rd_idx;
         if (ttisnumber(v_res) && ttisnumber(rd_val)) {
           if (ttisinteger(v_res) && ttisinteger(rd_val)) {
             setivalue(ra, intop(+, ivalue(v_res), ivalue(rd_val)));
@@ -1701,20 +1760,20 @@ void luaV_execute (lua_State *L) {
       }
       vmcase(OP_FUSE_GETGETSUB) {
         Instruction next_i = *ci->u.l.savedpc++;
-        next_i = DECRYPT_INST(next_i, (int)(ci->u.l.savedpc - cl->p->code - 1), cl->p->inst_seed);
+        if (!predecrypted) next_i = DECRYPT_INST(next_i, (int)(ci->u.l.savedpc - code - 1), cl->p->inst_seed);
         int extra = GETARG_Ax(next_i);
         int re = (extra >> 9) & 0x1FF;
         int rf = extra & 0x1FF;
-        StkId tmp1 = base + cl->p->scratch_base;
+        StkId tmp1 = base + scratch_base;
         StkId tmp2 = tmp1 + 1;
         /* First table access */
         gettableProtected(L, RB(i), RKC(i), tmp1);
         /* Re-evaluate pointers as stack might have moved */
-        tmp1 = base + cl->p->scratch_base;
+        tmp1 = base + scratch_base;
         tmp2 = tmp1 + 1;
-        gettableProtected(L, base + re, ISK(rf) ? get_rk_ptr(k, rf, tmp2 + 1) : base + rf, tmp2);
+        gettableProtected(L, base + re, ISK(rf) ? get_rk_ptr(k, rf, tmp2 + 1, predecrypted) : base + rf, tmp2);
         ra = RA(i);
-        tmp1 = base + cl->p->scratch_base;
+        tmp1 = base + scratch_base;
         tmp2 = tmp1 + 1;
         if (ttisnumber(tmp1) && ttisnumber(tmp2)) {
             lua_Number n1 = 0, n2 = 0;
